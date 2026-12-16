@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdio>
@@ -8,9 +9,11 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json-schema.hpp>
 #include <nlohmann/json.hpp>
@@ -102,6 +105,54 @@ std::string ValidateSchemaDefaults()
     }
   }
   return errors.str();
+}
+
+// Whether the schema, after its references, is that of an object or of one of several
+// objects.
+bool IsObjectSchema(const json &root, const json &schema)
+{
+  const json *n = &schema;
+  while (n->is_object() && n->contains("$ref"))
+  {
+    n = &root.at(json::json_pointer(n->at("$ref").get<std::string>().substr(1)));
+  }
+  if (!n->is_object())
+  {
+    return false;
+  }
+  if (n->value("type", "") == "object" || n->contains("properties"))
+  {
+    return true;
+  }
+  const json alts = n->value("oneOf", n->value("anyOf", json::array()));
+  return !alts.empty() &&
+         std::ranges::all_of(alts, [&](const json &a) { return IsObjectSchema(root, a); });
+}
+
+// Collect the JSON pointers of the arrays of objects of the schema which accept an empty
+// array.
+void CollectEmptyObjectArrays(const json &root, const json &node, const std::string &ptr,
+                              std::vector<std::string> &out)
+{
+  if (node.is_object())
+  {
+    if (node.value("type", "") == "array" && node.contains("items") &&
+        IsObjectSchema(root, node.at("items")) && node.value("minItems", 0) < 1)
+    {
+      out.push_back(ptr);
+    }
+    for (const auto &[key, value] : node.items())
+    {
+      CollectEmptyObjectArrays(root, value, ptr + "/" + key, out);
+    }
+  }
+  else if (node.is_array())
+  {
+    for (std::size_t i = 0; i < node.size(); i++)
+    {
+      CollectEmptyObjectArrays(root, node[i], ptr + "/" + std::to_string(i), out);
+    }
+  }
 }
 
 }  // namespace
@@ -541,6 +592,103 @@ TEST_CASE("Schema Validation - Sub-schema by Key", "[schema][Serial]")
     std::string err = ValidateConfig(data, "Postprocessing");
     CHECK(!err.empty());
     CHECK(err.find("not found") != std::string::npos);
+  }
+}
+
+TEST_CASE("Schema Validation - Empty Arrays", "[schema][Serial]")
+{
+  // Except for "BoundaryPairs", an empty array of objects means the same as leaving it out,
+  // so the schema rejects it: tools may then use an empty array, such as "Terminal": [], as
+  // a marker.
+  SECTION("Every array of objects but BoundaryPairs has minItems")
+  {
+    const auto &schema_map = schema::GetSchemaMap();
+    auto it = schema_map.find("config-schema.json");
+    REQUIRE(it != schema_map.end());
+    const json root = json::parse(it->second);
+    std::vector<std::string> empty;
+    CollectEmptyObjectArrays(root, root, "", empty);
+    INFO(
+        "Arrays of objects which accept []: " << fmt::format("{}", fmt::join(empty, ", ")));
+    // "BoundaryPairs" is required, and [] gives a Floquet wave vector to a mesh which is
+    // periodic already.
+    CHECK(empty == std::vector<std::string>{"/$defs/Periodic/properties/BoundaryPairs"});
+  }
+
+  SECTION("Arrays of entries")
+  {
+    // Valid with one entry, invalid empty.
+    const std::vector<std::tuple<std::string, std::string, json>> arrays = {
+        {"Boundaries", "/Terminal", {{"Index", 1}, {"Attributes", {1}}}},
+        {"Boundaries",
+         "/LumpedPort",
+         {{"Index", 1}, {"Attributes", {1}}, {"R", 50.0}, {"Direction", "+X"}}},
+        {"Boundaries",
+         "/Postprocessing/SurfaceFlux",
+         {{"Index", 1}, {"Attributes", {1}}, {"Type", "Electric"}}},
+        {"Domains", "/Materials", {{"Attributes", {1}}}},
+        {"Driven", "/Samples", {{"Type", "Point"}, {"Freq", {1.0}}}}};
+    for (const auto &[key, pointer, entry] : arrays)
+    {
+      INFO(key << pointer);
+      json config = json::object();
+      config[json::json_pointer(pointer)] = json::array({entry});
+      CHECK(ValidateConfig(config, key).empty());
+      config[json::json_pointer(pointer)] = json::array();
+      CHECK(!ValidateConfig(config, key).empty());
+    }
+  }
+
+  SECTION("Lumped port elements")
+  {
+    json boundaries = {{"LumpedPort",
+                        {{{"Index", 1},
+                          {"R", 50.0},
+                          {"Elements", {{{"Attributes", {1}}, {"Direction", "+X"}}}}}}}};
+    CHECK(ValidateConfig(boundaries, "Boundaries").empty());
+    boundaries["LumpedPort"][0]["Elements"] = json::array();
+    CHECK(!ValidateConfig(boundaries, "Boundaries").empty());
+  }
+
+  SECTION("Flux amounts")
+  {
+    json boundaries = {{"FluxLoop",
+                        {{{"Index", 1},
+                          {"FilmAttributes", {1}},
+                          {"HoleAttributes", {2}},
+                          {"FluxAmounts", {1.0}},
+                          {"Direction", "+Z"}}}}};
+    CHECK(ValidateConfig(boundaries, "Boundaries").empty());
+    boundaries["FluxLoop"][0]["FluxAmounts"] = json::array();
+    CHECK(!ValidateConfig(boundaries, "Boundaries").empty());
+  }
+
+  SECTION("Path lengths")
+  {
+    const json a = {0.0, 0.0, 0.0}, b = {1.0, 0.0, 0.0};
+    for (const auto *key : {"Impedance", "Voltage"})
+    {
+      json boundaries = {
+          {"Postprocessing", {{key, {{{"Index", 1}, {"VoltagePath", {a, b}}}}}}}};
+      CHECK(ValidateConfig(boundaries, "Boundaries").empty());
+      boundaries["Postprocessing"][key][0]["VoltagePath"] = {a};
+      CHECK(!ValidateConfig(boundaries, "Boundaries").empty());
+      boundaries["Postprocessing"][key][0]["VoltagePath"] = json::array();
+      CHECK(!ValidateConfig(boundaries, "Boundaries").empty());
+    }
+    json boundaries = {{"Postprocessing",
+                        {{"Impedance",
+                          {{{"Index", 1},
+                            {"VoltagePath", {a, b}},
+                            {"CurrentPath", {a, b, {0.0, 1.0, 0.0}}}}}}}}};
+    CHECK(ValidateConfig(boundaries, "Boundaries").empty());
+    boundaries["Postprocessing"]["Impedance"][0]["CurrentPath"] = {a, b};
+    CHECK(!ValidateConfig(boundaries, "Boundaries").empty());
+    json port = {
+        {"WavePort", {{{"Index", 1}, {"Attributes", {1}}, {"VoltagePath", {a, b}}}}}};
+    CHECK(ValidateConfig(port, "Boundaries").empty());
+    port["WavePort"][0]["VoltagePath"] = {a};
+    CHECK(!ValidateConfig(port, "Boundaries").empty());
   }
 }
 

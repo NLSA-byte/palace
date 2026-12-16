@@ -113,7 +113,11 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     sets them. SchemaVer 6-9-0 [PR 1233](https://github.com/awslabs/palace/pull/1233).
   - The `"Index"` of `config["Boundaries"]["Postprocessing"]["Impedance"]` and
     `config["Boundaries"]["Postprocessing"]["Voltage"]` entries must be positive, as every
-    other `"Index"`. SchemaVer 7-0-0
+    other `"Index"`. The arrays of objects, such as `config["Boundaries"]["Terminal"]` or
+    the `"Elements"` of a lumped port, and the `"FluxAmounts"` of a flux loop cannot be
+    empty, except the required `config["Boundaries"]["Periodic"]["BoundaryPairs"]`. A
+    `"VoltagePath"` needs at least two points, and a `"CurrentPath"` at least three.
+    SchemaVer 7-0-0
     [PR 1370](https://github.com/awslabs/palace/pull/1370).
   - The `"Index"` of a `config["Domains"]["PlaneWave"]` entry identifies the plane wave,
     and the new required `"Excitation"` is its excitation index, which it can share with
